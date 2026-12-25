@@ -504,7 +504,7 @@ class TinyAsrImeService : InputMethodService() {
 
     private fun applyThemeToChrome() {
         val kbBgDrawable = GradientDrawable().apply {
-            setColor(colors.bg)
+            setColor(this@TinyAsrImeService.colors.bg)
             cornerRadii = floatArrayOf(
                 dp(28).toFloat(), dp(28).toFloat(),
                 dp(28).toFloat(), dp(28).toFloat(),
@@ -784,7 +784,7 @@ class TinyAsrImeService : InputMethodService() {
                 bottomMargin = dp(6)
             }
             background = GradientDrawable().apply {
-                setColor(KeyboardData.withAlpha(colors.key, 102)) // ~40%
+                setColor(KeyboardData.withAlpha(this@TinyAsrImeService.colors.key, 102)) // ~40%
                 cornerRadius = dp(16).toFloat()
             }
             setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -1616,7 +1616,7 @@ class TinyAsrImeService : InputMethodService() {
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(colors.accent)
+                setColor(this@TinyAsrImeService.colors.accent)
                 cornerRadius = dp(12).toFloat()
             }
             setPadding(dp(14), dp(6), dp(14), dp(6))
