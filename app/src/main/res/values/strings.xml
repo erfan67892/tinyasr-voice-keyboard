@@ -23,10 +23,25 @@
 
     <string name="key_space">فاصله</string>
     <string name="cd_mic">شروع یا توقف ضبط صدا</string>
-    <string name="cd_globe">تغییر کیبورد</string>
+    <string name="cd_globe">تغییر زبان / کیبورد</string>
     <string name="cd_settings">تنظیمات</string>
     <string name="cd_backspace">حذف</string>
     <string name="cd_enter">تأیید / خط جدید</string>
+    <string name="cd_emoji">ایموجی</string>
+    <string name="cd_keyboard">برگشت به کیبورد</string>
+    <string name="cd_palette">رنگ کیبورد</string>
+    <string name="cd_shift">شیفت</string>
+
+    <string name="label_space_fa">فارسی</string>
+    <string name="label_space_en">English</string>
+    <string name="label_back_to_keyboard">برگشت به کیبورد</string>
+    <string name="theme_picker_title">رنگ کیبورد</string>
+    <string name="theme_presets_label">تم‌های آماده</string>
+    <string name="theme_mode_light">روشن</string>
+    <string name="theme_mode_dark">تیره</string>
+    <string name="theme_height_label">ارتفاع کیبورد</string>
+    <string name="theme_reset">بازنشانی</string>
+    <string name="theme_open_settings">تنظیمات مدل‌ها و واژه‌نامه</string>
 
     <string name="settings_title">تنظیمات کیبورد صوتی آفلاین</string>
     <string name="settings_subtitle">مبتنی بر TelegramMessenger/TinyASR — بدون نیاز به اینترنت و بدون مجوز شبکه</string>
