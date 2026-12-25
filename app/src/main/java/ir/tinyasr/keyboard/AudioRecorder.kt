@@ -15,8 +15,7 @@ class AudioRecorder(
     private val sampleRate: Int = 16000,
     private val chunkSamples: Int = 1600 // 100 ms chunks
 ) {
-    private val isRecording = AtomicBoolean(false)
-    private var audioRecord: AudioRecord? = null
+    private var running: AtomicBoolean? = null
     private var workerThread: Thread? = null
 
     @SuppressLint("MissingPermission")
@@ -24,7 +23,7 @@ class AudioRecorder(
         onChunk: (samples: FloatArray, count: Int, rms: Float) -> Unit,
         onError: (String) -> Unit
     ): Boolean {
-        if (isRecording.get()) return true
+        stop()
 
         val minBufferBytes = AudioRecord.getMinBufferSize(
             sampleRate,
@@ -56,8 +55,9 @@ class AudioRecorder(
             return false
         }
 
-        audioRecord = recorder
-        isRecording.set(true)
+        // Each recording owns its flag, so a slow old thread can never be revived by a new start().
+        val active = AtomicBoolean(true)
+        running = active
 
         workerThread = Thread({
             try {
@@ -65,7 +65,7 @@ class AudioRecorder(
                 val pcmShort = ShortArray(chunkSamples)
                 val pcmFloat = FloatArray(chunkSamples)
 
-                while (isRecording.get()) {
+                while (active.get()) {
                     val read = recorder.read(pcmShort, 0, pcmShort.size)
                     if (read > 0) {
                         var sumSq = 0.0
@@ -82,7 +82,7 @@ class AudioRecorder(
                     }
                 }
             } catch (e: Exception) {
-                if (isRecording.get()) {
+                if (active.get()) {
                     onError("خطا در ضبط صدا: ${e.message}")
                 }
             } finally {
@@ -103,10 +103,10 @@ class AudioRecorder(
     }
 
     fun stop() {
-        isRecording.set(false)
+        running?.set(false)
+        running = null
         val t = workerThread
         workerThread = null
-        audioRecord = null
         if (t != null && t != Thread.currentThread()) {
             try {
                 t.join(600)

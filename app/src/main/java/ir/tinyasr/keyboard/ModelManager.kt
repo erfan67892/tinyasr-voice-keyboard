@@ -3,6 +3,7 @@ package ir.tinyasr.keyboard
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -53,26 +54,31 @@ class ModelManager(private val context: Context) {
 
     fun getFile(kind: ModelKind): File = File(modelsDir, kind.targetFileName)
 
-    fun syncFromExternalDropDir(): Int {
-        val ext = externalDropDir ?: return 0
+    /** Decompresses new files from the ADB drop folder. Slow: never call on the main thread. */
+    fun syncFromExternalDropDir(): Int = synchronized(FILE_LOCK) {
+        val ext = externalDropDir ?: return@synchronized 0
         var imported = 0
-        val files = ext.listFiles() ?: return 0
+        val files = ext.listFiles() ?: return@synchronized 0
         for (f in files) {
             if (!f.isFile) continue
             val kind = classifyFileName(f.name) ?: continue
             val dest = getFile(kind)
             if (dest.exists() && dest.length() > 0 && dest.lastModified() >= f.lastModified()) continue
             val isGz = f.name.lowercase().endsWith(".gz")
-            FileInputStream(f).use { input ->
-                writeStreamAtomically(input, dest, isGz)
+            try {
+                FileInputStream(f).use { input ->
+                    writeStreamAtomically(input, dest, isGz)
+                }
+                imported++
+            } catch (e: Exception) {
+                // A truncated or half-pushed file must not crash the app; the next scan retries it.
+                Log.w("ModelManager", "Could not import ${f.name}", e)
             }
-            imported++
         }
-        return imported
+        imported
     }
 
     fun getStatus(): ModelStatus {
-        syncFromExternalDropDir()
         fun sizeMb(kind: ModelKind): Float {
             val f = getFile(kind)
             return if (f.exists()) f.length() / (1024f * 1024f) else 0f
@@ -161,7 +167,7 @@ class ModelManager(private val context: Context) {
         return if (f.exists()) f.delete() else true
     }
 
-    private fun writeStreamAtomically(rawInput: java.io.InputStream, dest: File, isGzip: Boolean) {
+    private fun writeStreamAtomically(rawInput: java.io.InputStream, dest: File, isGzip: Boolean) = synchronized(FILE_LOCK) {
         val tmp = File(dest.parentFile, "${dest.name}.tmp")
         try {
             val source = BufferedInputStream(rawInput, 64 * 1024)
@@ -177,7 +183,7 @@ class ModelManager(private val context: Context) {
                     output.flush()
                 }
             }
-            if (dest.exists()) dest.delete()
+            // rename() replaces dest atomically, so the old model stays usable until this succeeds.
             if (!tmp.renameTo(dest)) {
                 tmp.copyTo(dest, overwrite = true)
                 tmp.delete()
@@ -210,6 +216,7 @@ class ModelManager(private val context: Context) {
     }
 
     companion object {
+        private val FILE_LOCK = Any()
         private const val PREFS_NAME = "tinyasr_keyboard_prefs"
         private const val KEY_MODE = "voice_mode"
         private const val KEY_BILINGUAL_LANG = "bilingual_lang"

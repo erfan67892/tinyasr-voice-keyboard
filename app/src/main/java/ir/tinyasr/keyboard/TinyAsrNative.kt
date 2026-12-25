@@ -39,6 +39,9 @@ object TinyAsrNative {
     // Optional tinylid for auto EN/FA detection when using en-fa.tzf
     external fun nativeLoadLid(lidPath: String, vadPath: String?): Long
     external fun nativeFreeLid(lidHandle: Long)
+    /** Samples of speech (per Silero VAD) in [pcm], or -1 if unknown. */
+    external fun nativeSpeechSamples(lidHandle: Long, pcm: FloatArray, length: Int): Int
+
     external fun nativeDetectLanguage(
         lidHandle: Long,
         pcm: FloatArray,

@@ -46,7 +46,6 @@
     { "source": "پی سی ال", "target": "PCL" },
     { "source": "ام سی ال", "target": "MCL" },
     { "source": "ال سی ال", "target": "LCL" },
-    { "source": "تی ای آر", "target": "THR" },
     { "source": "تی اچ آر", "target": "THR" },
     { "source": "تی کی آر", "target": "TKR" },
     { "source": "دی دی اچ", "target": "DDH" },

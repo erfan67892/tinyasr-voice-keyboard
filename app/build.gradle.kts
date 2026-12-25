@@ -12,8 +12,8 @@ android {
         applicationId = "ir.tinyasr.keyboard"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.1.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -30,6 +30,19 @@ android {
         }
     }
 
+    // A fixed key (from CI secrets) lets a new APK install over the old one and keep the models.
+    val keystorePath = System.getenv("SIGNING_KEYSTORE_PATH")
+    if (!keystorePath.isNullOrBlank()) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("SIGNING_STORE_PASSWORD")
+                keyAlias = System.getenv("SIGNING_KEY_ALIAS")
+                keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -37,9 +50,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Uses debug signing by default in CI so the APK is immediately installable for testing.
-            // Replace with your own release keystore for Play Store / F-Droid distribution.
-            signingConfig = signingConfigs.getByName("debug")
+            // Falls back to debug signing (a different key on each fresh CI runner).
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
         debug {
             isDebuggable = true

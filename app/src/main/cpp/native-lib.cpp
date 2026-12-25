@@ -294,6 +294,28 @@ Java_ir_tinyasr_keyboard_TinyAsrNative_nativeFreeLid(JNIEnv *, jobject, jlong li
     }
 }
 
+JNIEXPORT jint JNICALL
+Java_ir_tinyasr_keyboard_TinyAsrNative_nativeSpeechSamples(
+    JNIEnv *env,
+    jobject,
+    jlong lidHandle,
+    jfloatArray pcmJ,
+    jint length
+) {
+    if (lidHandle == 0 || pcmJ == nullptr || length <= 0 || length > env->GetArrayLength(pcmJ)) {
+        return -1;
+    }
+    jfloat *pcm = env->GetFloatArrayElements(pcmJ, nullptr);
+    if (pcm == nullptr) {
+        return -1;
+    }
+    std::vector<float> speech(static_cast<size_t>(length));
+    int64_t n = tinylid_speech(reinterpret_cast<TinylidModel *>(lidHandle), pcm,
+                               static_cast<size_t>(length), speech.data());
+    env->ReleaseFloatArrayElements(pcmJ, pcm, JNI_ABORT);
+    return static_cast<jint>(n);
+}
+
 JNIEXPORT jstring JNICALL
 Java_ir_tinyasr_keyboard_TinyAsrNative_nativeDetectLanguage(
     JNIEnv *env,

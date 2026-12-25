@@ -4,11 +4,13 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.ImageButton
 import android.widget.TextView
@@ -16,6 +18,7 @@ import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * Offline Persian & English voice-typing InputMethodService powered by TelegramMessenger/TinyASR.
@@ -42,16 +45,25 @@ class TinyAsrImeService : InputMethodService() {
     private var loadedLidPath: String? = null
     private var sessionHandle: Long = 0L
 
-    // Auto language detection buffer (when EN+FA + tinylid.bin are active)
+    // Auto language detection buffer (EN+FA + tinylid.bin), accessed ONLY on asrExecutor
     private var awaitingLid = false
-    private val lidBuffer = ArrayList<Float>()
-    private val lidSampleTarget = 24000 // ~1.5 s at 16 kHz
+    private val lidBuffer = FloatArray(LID_BUFFER_CAPACITY)
+    private var lidCount = 0
+    private var lidNextCheck = 0
 
-    // Recording & UI state
-    @Volatile
-    private var isRecording = false
+    /** One tap-to-stop recording. Results are delivered only to the editor it was started in. */
+    private class Dictation(val editorGeneration: Int, val fallbackLang: String)
+
+    // Recording & UI state (main thread)
+    private var activeDictation: Dictation? = null
+    private val isRecording: Boolean get() = activeDictation != null
+    private var editorGeneration = 0
+    private var hasComposingText = false
     private var currentMode: VoiceMode = VoiceMode.FA
     private var activeLangCode: String = "fa"
+
+    // The dictation that owns the open native session (asrExecutor)
+    private var engineDictation: Dictation? = null
 
     // Views
     private var rootView: View? = null
@@ -94,6 +106,7 @@ class TinyAsrImeService : InputMethodService() {
             val tv = view.findViewById<TextView>(id)
             punctButtons.add(tv)
             tv.setOnClickListener {
+                hasComposingText = false
                 currentInputConnection?.commitText(tv.text.toString(), 1)
             }
         }
@@ -111,6 +124,7 @@ class TinyAsrImeService : InputMethodService() {
             openSettings()
         }
         view.findViewById<View>(R.id.btn_space).setOnClickListener {
+            hasComposingText = false
             currentInputConnection?.commitText(" ", 1)
         }
         view.findViewById<ImageButton>(R.id.btn_backspace).setOnClickListener {
@@ -124,6 +138,22 @@ class TinyAsrImeService : InputMethodService() {
         return view
     }
 
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        if (restarting) hasComposingText = false else onEditorChanged()
+    }
+
+    override fun onFinishInput() {
+        onEditorChanged()
+        super.onFinishInput()
+    }
+
+    private fun onEditorChanged() {
+        if (isRecording) stopRecording()
+        editorGeneration++
+        hasComposingText = false
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         currentMode = modelManager.getActiveMode()
@@ -131,6 +161,15 @@ class TinyAsrImeService : InputMethodService() {
         // Pick up any glossary edits or toggles saved in SettingsActivity.
         glossaryStore.invalidateCache()
         refreshUiState()
+        syncModelsInBackground()
+    }
+
+    private fun syncModelsInBackground() {
+        asrExecutor.execute {
+            if (modelManager.syncFromExternalDropDir() > 0) {
+                mainHandler.post { refreshUiState() }
+            }
+        }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -242,114 +281,121 @@ class TinyAsrImeService : InputMethodService() {
 
         val (asrFile, fallbackLang) = resolved
         val useAutoLid = (currentMode == VoiceMode.EN_FA) && modelManager.isReady(ModelKind.LID)
+        val dictation = Dictation(editorGeneration, fallbackLang)
+        activeDictation = dictation
 
         statusText?.text = getString(R.string.status_loading)
-        isRecording = true
         btnMic?.isActivated = true
         waveformView?.setActive(true)
 
-        asrExecutor.execute {
-            val modelOk = ensureModelLoaded(asrFile, vadFile)
-            if (!modelOk) {
-                val err = TinyAsrNative.nativeGetLastError()
+        // Queued before any audio: the single-threaded executor runs it first, and the chunks
+        // captured while the model loads wait behind it.
+        asrExecutor.execute { openEngine(dictation, asrFile, vadFile, useAutoLid) }
+
+        // Started here on the main thread, so stopRecording() can never run before the mic starts.
+        var startError: String? = null
+        val started = audioRecorder.start(
+            onChunk = { samples, count, rms ->
                 mainHandler.post {
-                    isRecording = false
-                    refreshUiState()
-                    statusText?.text = getString(R.string.status_load_error, err.ifBlank { "unknown" })
+                    if (activeDictation === dictation) waveformView?.pushLevel(rms)
                 }
-                return@execute
-            }
-
-            if (useAutoLid) {
-                ensureLidLoaded(modelManager.getFile(ModelKind.LID), vadFile)
-                awaitingLid = lidHandle != 0L
-                lidBuffer.clear()
-            } else {
-                awaitingLid = false
-            }
-
-            if (!awaitingLid) {
-                if (!startSessionInternal(fallbackLang)) {
-                    val err = TinyAsrNative.nativeGetLastError()
-                    mainHandler.post {
-                        isRecording = false
-                        refreshUiState()
-                        statusText?.text = getString(R.string.status_session_error, err.ifBlank { "unknown" })
-                    }
-                    return@execute
+                try {
+                    asrExecutor.execute { processAudioChunk(dictation, samples, count) }
+                } catch (_: RejectedExecutionException) {
+                    // The service is being destroyed.
                 }
-            }
-
-            mainHandler.post {
-                if (!isRecording) return@post
-                statusText?.text = if (awaitingLid) {
-                    getString(R.string.status_detecting_lang)
-                } else {
-                    getString(R.string.status_listening)
-                }
-            }
-
-            val started = audioRecorder.start(
-                onChunk = { samples, count, rms ->
-                    mainHandler.post { waveformView?.pushLevel(rms) }
-                    if (isRecording) {
-                        asrExecutor.execute { processAudioChunk(samples, count, fallbackLang) }
-                    }
-                },
-                onError = { msg ->
-                    mainHandler.post {
+            },
+            onError = { msg ->
+                startError = msg
+                mainHandler.post {
+                    if (activeDictation === dictation) {
                         stopRecording()
                         statusText?.text = msg
                     }
                 }
-            )
-
-            if (!started) {
-                mainHandler.post {
-                    isRecording = false
-                    refreshUiState()
-                }
             }
+        )
+
+        if (!started) {
+            abortRecording(dictation, startError)
+            asrExecutor.execute { finishEngine(dictation) }
+        }
+    }
+
+    /** Main thread: give up on [dictation] and keep [message] on screen. */
+    private fun abortRecording(dictation: Dictation, message: String?) {
+        if (activeDictation !== dictation) return
+        activeDictation = null
+        audioRecorder.stop()
+        refreshUiState()
+        if (message != null) statusText?.text = message
+    }
+
+    /** asrExecutor: load the models and, unless the language is still unknown, open the session. */
+    private fun openEngine(dictation: Dictation, asrFile: File, vadFile: File, useAutoLid: Boolean) {
+        engineDictation = null
+        if (!ensureModelLoaded(asrFile, vadFile)) {
+            val err = TinyAsrNative.nativeGetLastError().ifBlank { "unknown" }
+            mainHandler.post {
+                abortRecording(dictation, getString(R.string.status_load_error, err))
+            }
+            return
+        }
+
+        if (useAutoLid) ensureLidLoaded(modelManager.getFile(ModelKind.LID), vadFile)
+        awaitingLid = useAutoLid && lidHandle != 0L
+        lidCount = 0
+        lidNextCheck = LID_MIN_SPEECH
+
+        if (!awaitingLid && !startSessionInternal(dictation.fallbackLang)) {
+            val err = TinyAsrNative.nativeGetLastError().ifBlank { "unknown" }
+            mainHandler.post {
+                abortRecording(dictation, getString(R.string.status_session_error, err))
+            }
+            return
+        }
+
+        engineDictation = dictation
+        val detecting = awaitingLid
+        mainHandler.post {
+            if (activeDictation !== dictation) return@post
+            statusText?.text = getString(
+                if (detecting) R.string.status_detecting_lang else R.string.status_listening
+            )
         }
     }
 
     private fun stopRecording() {
-        if (!isRecording) return
-        isRecording = false
+        val dictation = activeDictation ?: return
+        activeDictation = null
+        // Joins the recorder thread, so its last chunk is queued before the finalize task below.
         audioRecorder.stop()
         btnMic?.isActivated = false
         waveformView?.setActive(false)
         statusText?.text = getString(R.string.status_finalizing)
 
-        val fallbackLang = if (currentMode == VoiceMode.FA) "fa" else modelManager.getBilingualLang()
+        asrExecutor.execute { finishEngine(dictation) }
+    }
 
-        asrExecutor.execute {
-            if (awaitingLid && lidBuffer.isNotEmpty()) {
-                val buffered = lidBuffer.toFloatArray()
-                lidBuffer.clear()
-                awaitingLid = false
-                val detected = if (lidHandle != 0L) {
-                    TinyAsrNative.nativeDetectLanguage(lidHandle, buffered, buffered.size, "en,fa")
-                        .ifBlank { fallbackLang }
-                } else {
-                    fallbackLang
-                }
-                if (startSessionInternal(detected)) {
-                    val pushJson = TinyAsrNative.nativeSessionPush(sessionHandle, buffered, buffered.size)
-                    handleEventsJson(pushJson)
-                }
-            }
+    /** asrExecutor: flush buffered audio, emit the final words and close the session. */
+    private fun finishEngine(dictation: Dictation) {
+        if (engineDictation !== dictation) return // never opened: the error is already on screen
 
-            if (sessionHandle != 0L) {
-                val finalJson = TinyAsrNative.nativeSessionFinish(sessionHandle)
-                handleEventsJson(finalJson)
-                freeSessionInternal()
-            }
+        if (awaitingLid && lidCount > 0) startSessionFromLidBuffer(dictation)
+        awaitingLid = false
 
-            mainHandler.post {
+        if (sessionHandle != 0L) {
+            handleEventsJson(dictation, TinyAsrNative.nativeSessionFinish(sessionHandle))
+            freeSessionInternal()
+        }
+        engineDictation = null
+
+        mainHandler.post {
+            if (dictation.editorGeneration == editorGeneration) {
                 currentInputConnection?.finishComposingText()
-                refreshUiState()
+                hasComposingText = false
             }
+            refreshUiState()
         }
     }
 
@@ -362,29 +408,55 @@ class TinyAsrImeService : InputMethodService() {
         }
     }
 
-    private fun processAudioChunk(samples: FloatArray, count: Int, fallbackLang: String) {
+    private fun processAudioChunk(dictation: Dictation, samples: FloatArray, count: Int) {
+        if (engineDictation !== dictation) return
+
         if (awaitingLid) {
-            for (i in 0 until count) lidBuffer.add(samples[i])
-            if (lidBuffer.size >= lidSampleTarget) {
-                val buffered = lidBuffer.toFloatArray()
-                lidBuffer.clear()
-                awaitingLid = false
-                val detected = TinyAsrNative.nativeDetectLanguage(lidHandle, buffered, buffered.size, "en,fa")
-                    .ifBlank { fallbackLang }
-                mainHandler.post {
-                    statusText?.text = getString(R.string.status_listening_lang, detected.uppercase())
-                }
-                if (startSessionInternal(detected)) {
-                    val json = TinyAsrNative.nativeSessionPush(sessionHandle, buffered, buffered.size)
-                    handleEventsJson(json)
-                }
-            }
+            val n = minOf(count, lidBuffer.size - lidCount)
+            samples.copyInto(lidBuffer, lidCount, 0, n)
+            lidCount += n
+            if (lidCount >= lidNextCheck) checkLanguage(dictation)
             return
         }
 
         if (sessionHandle == 0L) return
-        val json = TinyAsrNative.nativeSessionPush(sessionHandle, samples, count)
-        handleEventsJson(json)
+        handleEventsJson(dictation, TinyAsrNative.nativeSessionPush(sessionHandle, samples, count))
+    }
+
+    /** Decide the language only once enough SPEECH (not just audio) has been heard. */
+    private fun checkLanguage(dictation: Dictation) {
+        val measured = TinyAsrNative.nativeSpeechSamples(lidHandle, lidBuffer, lidCount)
+        val speech = if (measured >= 0) measured else lidCount // no VAD: go by duration
+
+        if (speech >= LID_MIN_SPEECH || (speech > 0 && lidCount >= LID_MAX_WAIT)) {
+            startSessionFromLidBuffer(dictation)
+            return
+        }
+        if (speech == 0 && lidCount > 2 * LID_KEEP_SILENCE) {
+            // Only silence so far: keep the last second (it may hold the first syllable).
+            lidBuffer.copyInto(lidBuffer, 0, lidCount - LID_KEEP_SILENCE, lidCount)
+            lidCount = LID_KEEP_SILENCE
+        }
+        lidNextCheck = lidCount + LID_CHECK_STEP
+    }
+
+    private fun startSessionFromLidBuffer(dictation: Dictation) {
+        val buffered = lidBuffer.copyOf(lidCount)
+        lidCount = 0
+        awaitingLid = false
+        val detected = TinyAsrNative.nativeDetectLanguage(lidHandle, buffered, buffered.size, "en,fa")
+            .ifBlank { dictation.fallbackLang }
+        mainHandler.post {
+            if (activeDictation === dictation) {
+                statusText?.text = getString(R.string.status_listening_lang, detected.uppercase())
+            }
+        }
+        if (startSessionInternal(detected)) {
+            handleEventsJson(
+                dictation,
+                TinyAsrNative.nativeSessionPush(sessionHandle, buffered, buffered.size)
+            )
+        }
     }
 
     private fun applyGlossaryIfActive(text: String): String {
@@ -396,7 +468,15 @@ class TinyAsrImeService : InputMethodService() {
         }
     }
 
-    private fun handleEventsJson(rawJson: String) {
+    /** Main thread delivery, dropped if the user has moved to another editor. */
+    private fun deliver(dictation: Dictation, action: (InputConnection) -> Unit) {
+        mainHandler.post {
+            if (dictation.editorGeneration != editorGeneration) return@post
+            currentInputConnection?.let(action)
+        }
+    }
+
+    private fun handleEventsJson(dictation: Dictation, rawJson: String) {
         if (rawJson.isBlank() || rawJson == "[]") return
         try {
             val events = JSONArray(rawJson)
@@ -407,8 +487,9 @@ class TinyAsrImeService : InputMethodService() {
                         val words = extractWordsText(ev.optJSONArray("words"))
                         if (words.isNotEmpty()) {
                             val processed = applyGlossaryIfActive(words)
-                            mainHandler.post {
-                                currentInputConnection?.commitText("$processed ", 1)
+                            deliver(dictation) { ic ->
+                                ic.commitText("$processed ", 1)
+                                hasComposingText = false
                             }
                         }
                     }
@@ -416,10 +497,13 @@ class TinyAsrImeService : InputMethodService() {
                         val open = extractWordsText(ev.optJSONArray("open"))
                         val tail = extractWordsText(ev.optJSONArray("tail"))
                         val combined = listOf(open, tail).filter { it.isNotEmpty() }.joinToString(" ")
-                        if (combined.isNotEmpty()) {
-                            val processed = applyGlossaryIfActive(combined)
-                            mainHandler.post {
-                                currentInputConnection?.setComposingText(processed, 1)
+                        val processed = applyGlossaryIfActive(combined)
+                        deliver(dictation) { ic ->
+                            // An empty partial withdraws what is shown. Without a composing region
+                            // setComposingText("") would delete the user's selection, hence the flag.
+                            if (processed.isNotEmpty() || hasComposingText) {
+                                ic.setComposingText(processed, 1)
+                                hasComposingText = processed.isNotEmpty()
                             }
                         }
                     }
@@ -527,7 +611,7 @@ class TinyAsrImeService : InputMethodService() {
 
     private fun switchToPreviousKeyboard() {
         val switched = try {
-            switchToPreviousInputMethod()
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && switchToPreviousInputMethod()
         } catch (_: Exception) {
             false
         }
@@ -547,4 +631,12 @@ class TinyAsrImeService : InputMethodService() {
     private fun hasAudioPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
+
+    private companion object {
+        const val LID_MIN_SPEECH = 24_000 // 1.5 s of speech at 16 kHz
+        const val LID_MAX_WAIT = 64_000 // decide on less speech after 4 s of audio
+        const val LID_CHECK_STEP = 8_000
+        const val LID_KEEP_SILENCE = 16_000
+        const val LID_BUFFER_CAPACITY = 160_000
+    }
 }

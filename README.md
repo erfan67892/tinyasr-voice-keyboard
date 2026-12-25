@@ -7,6 +7,18 @@
 2. وارد تب **Actions** در مخزن شوید، روی **Build TinyASR Voice Keyboard APK (arm64-v8a)** بزنید و در صورت نیاز **Run workflow** را انتخاب کنید.
 3. پس از پایان ساخت (حدود ۵ تا ۱۰ دقیقه)، فایل `TinyAsrVoiceKeyboard-arm64-v8a` را از بخش **Artifacts** دانلود کرده و APK داخل آن را روی گوشی نصب کنید.
 
+## امضای ثابت APK (برای آپدیت بدون حذف برنامه)
+یک‌بار کلید بسازید و آن را جای امنی نگه دارید (در مخزن commit نکنید):
+
+```bash
+keytool -genkeypair -v -keystore release.jks -alias tinyasr -keyalg RSA -keysize 4096 -validity 10000
+base64 -w0 release.jks > release.jks.base64
+```
+
+سپس در GitHub از مسیر **Settings → Secrets and variables → Actions** این چهار مقدار را بسازید: `SIGNING_KEYSTORE_BASE64` (محتوای فایل base64)، `SIGNING_STORE_PASSWORD`، `SIGNING_KEY_ALIAS` (اینجا `tinyasr`) و `SIGNING_KEY_PASSWORD`.
+
+اگر نسخه قبلی با کلید دیگری نصب شده، بار اول باید آن را حذف کنید (مدل‌ها دوباره وارد می‌شوند).
+
 ## دانلود و بارگذاری مدل‌ها (`.tzf.gz` و `silero_vad.onnx.gz`)
 فایل‌های زیر را از [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models) دانلود کنید:
 - `silero_vad.onnx.gz` (~۱.۸۵ MiB) — **ضروری**
